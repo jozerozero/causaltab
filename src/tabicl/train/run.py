@@ -570,7 +570,8 @@ class Trainer:
         micro_y = micro_y.to(self.config.device)
         micro_d = micro_d.to(self.config.device)
 
-        y_train = micro_y[:, :train_size]
+        # zijian: 这儿的y需要是因果图
+        y_train = micro_y[:, :train_size]  
         y_test = micro_y[:, train_size:]
 
         # Set DDP gradient sync for last micro batch only

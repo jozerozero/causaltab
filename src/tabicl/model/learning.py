@@ -226,6 +226,219 @@ class ICLearning(nn.Module):
 
         return out
 
+
+class CausalICLearning(nn.Module):
+    """Dataset-wise in-context learning for temporal causal discovery.
+
+    This variant predicts a binary causal adjacency matrix for each dataset by
+    treating every possible directed edge as an independent Bernoulli outcome.
+    Training labels provide the ground-truth adjacency matrices for the
+    training portion of the sequence, and the model must recover the adjacency
+    for the remaining samples.
+
+    Parameters
+    ----------
+    max_nodes : int
+        Maximum number of variables present in any dataset. The decoder produces
+        ``max_nodes²`` logits corresponding to all ordered pairs.
+
+    d_model : int
+        Model dimension for the in-context transformer.
+
+    num_blocks : int
+        Number of transformer blocks used for in-context learning.
+
+    nhead : int
+        Number of attention heads in the in-context transformer.
+
+    dim_feedforward : int
+        Dimension of the feedforward network within each transformer block.
+
+    dropout : float, default=0.0
+        Dropout rate applied inside the transformer.
+
+    activation : str or unary callable, default="gelu"
+        Activation function used in the feedforward network.
+
+    norm_first : bool, default=True
+        Whether to use the pre-norm transformer architecture.
+    """
+
+    def __init__(
+        self,
+        max_nodes: int,
+        d_model: int,
+        num_blocks: int,
+        nhead: int,
+        dim_feedforward: int,
+        dropout: float = 0.0,
+        activation: str | callable = "gelu",
+        norm_first: bool = True,
+    ):
+        super().__init__()
+        self.max_nodes = max_nodes
+        self.num_edges = max_nodes * max_nodes
+        self.norm_first = norm_first
+
+        self.tf_icl = Encoder(
+            num_blocks=num_blocks,
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation=activation,
+            norm_first=norm_first,
+        )
+        if self.norm_first:
+            self.ln = nn.LayerNorm(d_model)
+
+        self.y_encoder = nn.Sequential(
+            nn.Linear(self.num_edges, d_model * 2),
+            nn.GELU(),
+            nn.Linear(d_model * 2, d_model),
+        )
+        self.decoder = nn.Sequential(
+            nn.Linear(d_model, d_model * 2),
+            nn.GELU(),
+            nn.Linear(d_model * 2, self.num_edges),
+        )
+
+        self.inference_mgr = InferenceManager(enc_name="tf_icl", out_dim=self.num_edges)
+
+    def _flatten_adjacency(self, adjacency: Tensor) -> Tensor:
+        """Ensure adjacency tensors are flattened along the edge dimension."""
+        if adjacency.dim() == 4:
+            # (B, T, N, N) -> (B, T, N^2)
+            return adjacency.reshape(adjacency.size(0), adjacency.size(1), -1)
+        if adjacency.dim() == 3:
+            # Already flattened (B, T, N^2)
+            return adjacency
+        raise ValueError(
+            "Expected adjacency tensor with shape (B, T, N, N) or (B, T, N^2); "
+            f"got {tuple(adjacency.shape)} instead."
+        )
+
+    def _icl_predictions(self, R: Tensor, y_train: Tensor) -> Tensor:
+        """In-context predictions over edges."""
+
+        train_size = y_train.shape[1]
+        encoded_labels = self.y_encoder(self._flatten_adjacency(y_train).to(R.dtype))
+        R[:, :train_size] = R[:, :train_size] + encoded_labels
+        src = self.tf_icl(R, attn_mask=train_size)
+        if self.norm_first:
+            src = self.ln(src)
+        out = self.decoder(src)  # (B, T, num_edges)
+        return out
+
+    def _predict_edges(
+        self,
+        R: Tensor,
+        y_train: Tensor,
+        return_logits: bool = True,
+    ) -> Tensor:
+        """Generate predictions across all directed edges."""
+
+        train_size = y_train.shape[1]
+        out = self.inference_mgr(
+            self._icl_predictions,
+            inputs=OrderedDict([("R", R), ("y_train", y_train)]),
+        )
+        out = out[:, train_size:]
+
+        if not return_logits:
+            out = torch.sigmoid(out)
+
+        return out
+
+    def _inference_forward(
+        self,
+        R: Tensor,
+        y_train: Tensor,
+        return_logits: bool = True,
+        mgr_config: MgrConfig = None,
+    ) -> Tensor:
+        """Inference with automatic batching support."""
+
+        if mgr_config is None:
+            mgr_config = MgrConfig(
+                min_batch_size=1,
+                safety_factor=0.8,
+                offload=False,
+                auto_offload_pct=0.5,
+                device=None,
+                use_amp=True,
+                verbose=False,
+            )
+        self.inference_mgr.configure(**mgr_config)
+
+        out = self._predict_edges(R, y_train, return_logits=return_logits)
+        B, T, _ = out.shape
+        return out.view(B, T, self.max_nodes, self.max_nodes)
+
+    def forward(
+        self,
+        R: Tensor,
+        y_train: Tensor,
+        node_counts: Tensor | None = None,
+        return_logits: bool = True,
+        mgr_config: MgrConfig = None,
+    ) -> Tensor:
+        """Predict causal adjacency matrices via in-context learning.
+
+        Parameters
+        ----------
+        R : Tensor
+            Row representations of shape (B, T, D).
+
+        y_train : Tensor
+            Training adjacency matrices of shape (B, train_size, N, N) or
+            (B, train_size, N²) with ``N <= max_nodes``.
+
+        node_counts : Tensor, optional
+            Number of active nodes per dataset (shape (B,)). If provided, outputs
+            for padded nodes are set to zero.
+
+        return_logits : bool, default=True
+            If True returns raw logits; otherwise returns probabilities via sigmoid.
+
+        mgr_config : MgrConfig, optional
+            Inference manager configuration (used when ``self.training`` is False).
+        """
+
+        train_size = y_train.shape[1]
+
+        if self.training:
+            out = self._icl_predictions(R, y_train)
+            out = out[:, train_size:]
+            if not return_logits:
+                out = torch.sigmoid(out)
+        else:
+            out = self._inference_forward(R, y_train, return_logits=return_logits, mgr_config=mgr_config)
+            return self._mask_invalid_edges(out, node_counts, return_logits)
+
+        B, T, _ = out.shape
+        out = out.view(B, T, self.max_nodes, self.max_nodes)
+        return self._mask_invalid_edges(out, node_counts, return_logits)
+
+    def _mask_invalid_edges(self, tensor: Tensor, node_counts: Tensor | None, return_logits: bool) -> Tensor:
+        """Zero-out predictions corresponding to padded nodes."""
+
+        if node_counts is None:
+            return tensor
+
+        device = tensor.device
+        node_counts = node_counts.to(device)
+        batch_size = tensor.size(0)
+        max_nodes = self.max_nodes
+
+        node_indices = torch.arange(max_nodes, device=device)
+        valid = node_indices.unsqueeze(0) < node_counts.unsqueeze(1)
+        valid_mask = valid.unsqueeze(-1) & valid.unsqueeze(1)
+        valid_mask = valid_mask.unsqueeze(1).expand(batch_size, tensor.size(1), max_nodes, max_nodes)
+
+        fill_value = 0.0 if not return_logits else 0.0
+        return tensor.masked_fill(~valid_mask, fill_value)
+
     def _predict_standard(
         self,
         R: Tensor,
